@@ -172,11 +172,24 @@ def load_ground_truth(path, end: float | None = None) -> list[tuple[float, float
     raise ValueError(f"{path}: expected columns start,end or wall_ts,event; got {list(g.columns)}")
 
 
-def occupancy_intervals(df: pd.DataFrame, end: float, device: str = DEFAULT_DEVICE
-                        ) -> list[tuple[float, float]]:
-    """Predicted occupied intervals from the occupancy topic (receive times). Open interval closed at `end`."""
+def occupancy_intervals(df: pd.DataFrame, end: float, device: str = DEFAULT_DEVICE,
+                        start_ts: float | None = None) -> list[tuple[float, float]]:
+    """HA's occupied intervals from the occupancy topic (receive times); open interval closed at `end`.
+
+    HA publishes occupancy on change and sometimes re-asserts the current state, so only a
+    change of value starts or ends an interval. The state at the start of the window comes from
+    the recorder's initial snapshot (or a retained message); if neither is present the bed is
+    assumed vacant at the start, because a leading `vacant` may be a re-assertion, not a change.
+    """
     o = df[df.topic == Topics(device).occ].sort_values("rx")
     out, start = [], None
+    if start_ts is not None and len(o):
+        first = o.iloc[0]
+        # a retained message counts as the start state only if it arrived at subscribe time
+        known = bool(getattr(first, "initial", False)) or (
+            bool(first.retain) and first.rx - start_ts < 2.0)
+        if known and first.payload.strip().lower() == "occupied":
+            start = start_ts
     for r in o.itertuples():
         v = r.payload.strip().lower()
         if v == "occupied" and start is None:
@@ -189,27 +202,82 @@ def occupancy_intervals(df: pd.DataFrame, end: float, device: str = DEFAULT_DEVI
     return out
 
 
-def occupancy_accuracy(truth, pred, tol_s: float = 300.0) -> dict:
-    """Match each true interval with the first predicted interval overlapping [start, end+tol].
-    Entry delay = pred.start - true.start; exit delay = pred.end - true.end (positive = late).
-    Unmatched true = missed; predicted intervals overlapping no true interval (±tol) = false."""
-    used, rows = set(), []
+def occupancy_accuracy(truth, pred, tol_s: float = 300.0, end: float | None = None) -> dict:
+    """Event-level match of true presence intervals to HA's occupied intervals.
+
+    Each true interval is matched to the first predicted interval overlapping [start-tol, end+tol].
+    If that predicted interval already covers an earlier visit, the visit is *merged* (HA stayed
+    occupied through a short absence), not missed. Entry delay = pred.start - first true start;
+    exit delay = pred.end - last true end of the group (positive = late). Predicted intervals that
+    cover no true interval are false detections. With `end` (the window end), a visit or an HA
+    occupied period still open at the end has no exit delay (unknown), instead of a false 0 s.
+    """
+    groups: dict[int, list[tuple[float, float]]] = {}
+    rows = []
     for ts, te in truth:
-        m = next((i for i, (ps, pe) in enumerate(pred)
-                  if i not in used and ps <= te + tol_s and pe >= ts - tol_s), None)
+        # pair with the HA period that overlaps this visit most; only if none overlaps,
+        # fall back to the nearest period within the tolerance
+        ov = [(min(te, pe) - max(ts, ps), i) for i, (ps, pe) in enumerate(pred)]
+        best = max(ov, default=(0.0, None))
+        if best[0] > 0:
+            m = best[1]
+        else:
+            near = [(min(abs(ps - te), abs(ts - pe)), i) for i, (ps, pe) in enumerate(pred)
+                    if ps <= te + tol_s and pe >= ts - tol_s]
+            m = min(near)[1] if near else None
         if m is None:
-            rows.append({"true_start": ts, "true_end": te, "detected": False})
+            rows.append({"true_start": ts, "true_end": te, "detected": False, "merged": False})
             continue
-        used.add(m)
+        merged = m in groups
+        groups.setdefault(m, []).append((ts, te))
+        rows.append({"true_start": ts, "true_end": te, "detected": True, "merged": merged, "pred": m})
+    for m, g in groups.items():
         ps, pe = pred[m]
-        rows.append({"true_start": ts, "true_end": te, "detected": True,
-                     "entry_delay_s": ps - ts, "exit_delay_s": pe - te})
-    false = [p for i, p in enumerate(pred) if i not in used]
+        first = next(r for r in rows if r.get("pred") == m)
+        first["entry_delay_s"] = ps - g[0][0]
+        last = [r for r in rows if r.get("pred") == m][-1]
+        open_at_end = end is not None and (pe >= end - 1e-6 or g[-1][1] >= end - 1e-6)
+        if not open_at_end:
+            last["exit_delay_s"] = pe - g[-1][1]
+    false = [p for i, p in enumerate(pred) if i not in groups]
     det = [r for r in rows if r["detected"]]
-    return {"true_events": len(truth), "detected": len(det), "missed": len(truth) - len(det),
+    return {"true_events": len(truth), "detected": len(det) - sum(r["merged"] for r in det),
+            "merged": sum(r["merged"] for r in det), "missed": len(truth) - len(det),
             "false_detections": len(false), "rows": rows,
-            "entry_delay": describe_s([r["entry_delay_s"] for r in det]),
-            "exit_delay": describe_s([r["exit_delay_s"] for r in det])}
+            "entry_delay": describe_s([r["entry_delay_s"] for r in rows if "entry_delay_s" in r]),
+            "exit_delay": describe_s([r["exit_delay_s"] for r in rows if "exit_delay_s" in r])}
+
+
+def _clip(iv, start, end):
+    return [(max(a, start), min(b, end)) for a, b in iv if b > start and a < end]
+
+
+def time_accuracy(truth, pred, start: float, end: float) -> dict:
+    """Time-level agreement over [start, end]: share of time where HA's state equals the truth.
+
+    Complements event counts: a visit can be 'detected' while HA is wrong for minutes at
+    its start and end.
+    """
+    truth, pred = _clip(truth, start, end), _clip(pred, start, end)
+    pts = sorted({start, end, *[x for iv in truth + pred for x in iv]})
+    inside = lambda iv, t: any(a <= t < b for a, b in iv)  # noqa: E731
+    both = t_only = p_only = 0.0
+    for a, b in zip(pts, pts[1:]):
+        mid = (a + b) / 2
+        ti, pi = inside(truth, mid), inside(pred, mid)
+        d = b - a
+        if ti and pi:
+            both += d
+        elif ti:
+            t_only += d
+        elif pi:
+            p_only += d
+    window = end - start
+    correct = window - t_only - p_only
+    return {"window_s": window, "correct_s": correct,
+            "correct_pct": 100.0 * correct / window if window > 0 else float("nan"),
+            "true_occupied_s": both + t_only, "ha_occupied_s": both + p_only,
+            "ha_occupied_cat_absent_s": p_only, "cat_present_ha_vacant_s": t_only}
 
 
 def describe_s(v) -> dict:
@@ -313,6 +381,9 @@ def analyze_run(run_dir, ground_truth=None, influx_df=None, use_influx=False, oc
     st, ec = states(df, device), echoes(df, device)
     res = {"label": label(meta, run_dir), "device": device, "meta": meta, "loss": loss_stats(st),
            "throughput": throughput(st, meta)}
+    interval = (meta.get("config") or {}).get("interval_s") if isinstance(meta.get("config"), dict) else None
+    res["expected_by_duration"] = (int(res["throughput"]["duration_s"] // interval)
+                                   if interval and res["throughput"]["duration_s"] > 0 else None)
     r = rtt(st, ec)
     res["rtt_df"] = r
     res["rtt"] = describe_ms(r.rtt_ms)
@@ -324,7 +395,9 @@ def analyze_run(run_dir, ground_truth=None, influx_df=None, use_influx=False, oc
           f"Device **{device}**, scenario **{meta.get('scenario')}**, variant **{res['label']}**, config `{meta.get('config')}`, "
           f"broker `{meta.get('broker')}`.", "", "## Delivery and throughput", "",
           md_table([("duration (s)", T["duration_s"]), ("state msgs received", L["received"]),
-                    ("expected (seq span)", L["expected"]), ("lost", L["lost"]),
+                    ("expected (seq span, first to last received)", L["expected"]),
+                    ("expected from duration / interval", res["expected_by_duration"]),
+                    ("lost (gaps inside the seq span)", L["lost"]),
                     ("loss (%)", _fmt(L["loss_pct"], 3)), ("duplicates", L["duplicates"]),
                     ("reboots (seq resets)", L["reboots"]), ("largest gap (msgs)", L["max_gap"]),
                     ("msg/s", _fmt(T["msg_per_s"], 3)), ("payload mean (B)", T["mean_payload_B"]),
@@ -342,7 +415,7 @@ def analyze_run(run_dir, ground_truth=None, influx_df=None, use_influx=False, oc
         ax.hist(r.rtt_ms, bins=min(60, max(10, len(r) // 10)), color="#3b6ea5")
         for q, ls in (("p50", "--"), ("p95", ":")):
             ax.axvline(R[q], color="k", ls=ls, lw=1, label=f"{q} = {R[q]:.1f} ms")
-        ax.set_xlabel("RTT (ms)"); ax.set_ylabel("count"); ax.set_title(f"Echo RTT — {res['label']}")
+        ax.set_xlabel("RTT (ms)"); ax.set_ylabel("count"); ax.set_title(f"Echo RTT ({describe_run(meta, res['label'])})")
         ax.legend(); fig.tight_layout(); fig.savefig(out / "rtt_hist.png", dpi=150); plt.close(fig)
     if len(st):
         fig, ax = plt.subplots(figsize=(6, 3.5))
@@ -350,7 +423,7 @@ def analyze_run(run_dir, ground_truth=None, influx_df=None, use_influx=False, oc
         for g in L["gaps"]:
             ax.axhspan(g["after_seq"] + .5, g["after_seq"] + g["missing"] + .5, color="r", alpha=.3)
         ax.set_xlabel("time since first msg (s)"); ax.set_ylabel("seq")
-        ax.set_title(f"Sequence (red = lost) — {res['label']}")
+        ax.set_title(f"Sequence, red = lost ({describe_run(meta, res['label'])})")
         fig.tight_layout(); fig.savefig(out / "seq.png", dpi=150); plt.close(fig)
 
     # Influx
@@ -374,21 +447,42 @@ def analyze_run(run_dir, ground_truth=None, influx_df=None, use_influx=False, oc
         # keep only presence that overlaps the recorded window, clipped to it
         truth = [(max(a, run_start), min(b, run_end))
                  for a, b in load_ground_truth(ground_truth, end=run_end) if a < run_end and b > run_start]
-        pred = occupancy_intervals(df, run_end, device)
-        oc = occupancy_accuracy(truth, pred, occ_tol)
+        pred = occupancy_intervals(df, run_end, device, start_ts=run_start)
+        oc = occupancy_accuracy(truth, pred, occ_tol, end=run_end)
+        oc["time"] = time_accuracy(truth, pred, run_start, run_end)
         res["occupancy"] = oc
         pd.DataFrame(oc["rows"]).to_csv(out / "occupancy_events.csv", index=False)
         E, X = oc["entry_delay"], oc["exit_delay"]
         md += ["", f"## Occupancy vs ground truth (match tolerance {occ_tol:.0f} s)", "",
-               md_table([("true events", oc["true_events"]), ("detected", oc["detected"]),
+               md_table([("true visits", oc["true_events"]),
+                         ("detected (own HA occupied period)", oc["detected"]),
+                         ("merged into the previous detection (short absence)", oc["merged"]),
                          ("missed", oc["missed"]), ("false detections", oc["false_detections"]),
+                         ("time classified correctly (%)", _fmt(oc["time"]["correct_pct"], 1)),
+                         ("cat present, HA vacant (s)", oc["time"]["cat_present_ha_vacant_s"]),
+                         ("HA occupied, cat absent (s)", oc["time"]["ha_occupied_cat_absent_s"]),
+                         ("true occupied / HA occupied (s)",
+                          f"{_fmt(oc['time']['true_occupied_s'])} / {_fmt(oc['time']['ha_occupied_s'])}"),
                          ("entry delay mean / p50 / max (s)", f"{_fmt(E['mean'])} / {_fmt(E['p50'])} / {_fmt(E['max'])}"),
                          ("exit delay mean / p50 / max (s)", f"{_fmt(X['mean'])} / {_fmt(X['p50'])} / {_fmt(X['max'])}")])]
-        _plot_occupancy(st, truth, pred, out / "occupancy.png", res["label"])
+        _plot_occupancy(st, truth, pred, out / "occupancy.png", describe_run(meta, res["label"]))
 
     (out / "summary.md").write_text("\n".join(md) + "\n")
     return res
 
+
+
+def describe_run(meta: dict, fallback: str) -> str:
+    """Human-readable run settings for chart titles, e.g. 'sending interval 10 s, compact, QoS 0'.
+
+    A bare variant label like '10s' reads as a duration on a chart, so titles spell it out.
+    """
+    cfg = meta.get("config") or {}
+    if not isinstance(cfg, dict) or "interval_s" not in cfg:
+        return fallback
+    mode = cfg.get("mode", "compact")
+    qos = 1 if mode == "verbose" else 0
+    return f"sending interval {cfg['interval_s']} s, {mode}, QoS {qos}"
 
 def _plot_occupancy(st, truth, pred, path, title):
     starts = ([st.rx.min()] if len(st) else []) + [a for a, _ in truth] + [a for a, _ in pred]
@@ -400,7 +494,7 @@ def _plot_occupancy(st, truth, pred, path, title):
         ax.axvspan(a - t0, b - t0, ymin=0, ymax=.5, color="g", alpha=.25, label="ground truth" if i == 0 else None)
     for i, (a, b) in enumerate(pred):
         ax.axvspan(a - t0, b - t0, ymin=.5, ymax=1, color="orange", alpha=.3, label="HA occupied" if i == 0 else None)
-    ax.set_xlabel("time (s)"); ax.set_title(f"Occupancy — {title}"); ax.legend(loc="upper right", fontsize=8)
+    ax.set_xlabel("time (s)"); ax.set_title(f"Occupancy ({title})"); ax.legend(loc="upper right", fontsize=8)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
 
 
