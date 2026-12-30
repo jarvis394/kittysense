@@ -1,13 +1,10 @@
-# wokwi/ — Web Simulator + Multi-Server / Local Grafana Demo
+# wokwi/ — Pico W + BMP280 Web Simulator
 
 Runs the **actual C++ Pico W firmware** (`firmware/`, `SENSOR=bmp280`) in the **free** Wokwi browser simulator while keeping all simulation strictly on your local machine — **nothing from `wokwi/` or `simulator/` ever needs to be deployed to prod servers**.
 
 Every server component is decoupled via the MQTT contract (`docs/CONTRACT.md`):
 - **Local machine:** Wokwi browser tab (+ optional local-only bridge container if prod MQTT isn't publicly exposed)
-- **Server A:** MQTT broker (Mosquitto)
-- **Server B:** Home Assistant (`ha/packages/`)
-- **Server C:** InfluxDB v2 / InfluxDB Cloud
-- **Server D:** Grafana (`grafana/dashboards/kittysense.json`) / Grafana Cloud
+- **Live stack:** MQTT broker (Mosquitto) → Home Assistant (`ha/packages/`) → Grafana Cloud (`grafana/cloud/README.md`, including `kittysense_cloud.json` and `kittysense_home.json`)
 
 ## Files
 
@@ -19,7 +16,6 @@ Every server component is decoupled via the MQTT contract (`docs/CONTRACT.md`):
 | `bmp280.chip.json`, `bmp280.chip.c` | Custom I2C BMP280 chip (`0x76`, chip ID `0x58`) with live Temperature (°C) & Pressure (hPa) sliders |
 | `common.sh` | Shared defaults (`DEFAULT_DEMO_PREFIX`, bridge stanza, C string escaping) |
 | `bridge.sh` | Local-only Mosquitto bridge (`Wokwi -> private/remote prod MQTT broker`, nothing on prod) |
-| `demo.sh` | Optional all-in-one local Docker stack (Mosquitto + HA + InfluxDB + Grafana) |
 
 ---
 
@@ -28,7 +24,7 @@ Every server component is decoupled via the MQTT contract (`docs/CONTRACT.md`):
 ### Mode A — Remote / prod servers, public prod MQTT broker (zero local containers)
 
 ```text
-[Local browser: Wokwi .uf2] ──► [Prod MQTT] ──► [Prod HA] ──► [InfluxDB] ──► [Grafana]
+[Local browser: Wokwi .uf2] ──► [Prod MQTT] ──► [Prod HA] ──► [Grafana Cloud]
 ```
 
 Build the `.uf2` pointing directly at your prod MQTT broker (credentials stay in gitignored `wokwi/build/gen_secrets.h`):
@@ -45,7 +41,7 @@ No containers need to run locally, and nothing simulator-related touches prod.
 ### Mode B — Remote / prod servers, private prod MQTT broker (LAN / VPN / Tailscale)
 
 ```text
-[Local browser: Wokwi .uf2] ─► test.mosquitto.org ─► [Local-only bridge] ─► [Private Prod MQTT] ─► [Prod HA] ─► [InfluxDB] ─► [Grafana]
+[Local browser: Wokwi .uf2] ─► test.mosquitto.org ─► [Local-only bridge] ─► [Private Prod MQTT] ─► [Prod HA] ─► [Grafana Cloud]
 ```
 
 1. Build the `.uf2` with default relay settings (`test.mosquitto.org` + `DEMO_PREFIX`):
@@ -60,21 +56,9 @@ No containers need to run locally, and nothing simulator-related touches prod.
    ```
 3. Stop it after the demo with `make wokwi-bridge-down`. Nothing is installed or exposed on the prod server.
 
-### Mode C — All-in-one local demo on one laptop (isolated from prod)
-
-```text
-[Local browser: Wokwi .uf2] ─► test.mosquitto.org ─► [Local Docker: Mosquitto + HA + InfluxDB + Grafana]
-```
-
-```sh
-make wokwi-build
-make demo          # prints live Grafana URL (no login, 5s refresh, 5s occupancy hold)
-make demo-down     # cleans up local demo containers
-```
-
 ---
 
-## Load into Wokwi Web Simulator (same for all 3 modes)
+## Load into Wokwi Web Simulator (same for both modes)
 
 1. Open **[wokwi.com/projects/new/pi-pico-w-sdk](https://wokwi.com/projects/new/pi-pico-w-sdk)**.
 2. Click the blue **`+`** button on the diagram canvas → **Custom Chip** → name **`bmp280`** (language **C**) → **Create**.
@@ -85,9 +69,9 @@ make demo-down     # cleans up local demo containers
 
 ## Live presentation
 
-1. Put the **Wokwi tab** and **Grafana dashboard** side by side (add `?var-bed=bed1&from=now-5m&to=now&refresh=5s` to your Grafana dashboard URL for fast live updates).
+1. Put the **Wokwi tab** and the **Grafana Cloud dashboard** (`kittysense-home` or `kittysense-cloud`) side by side.
 2. Click the **BMP280** chip in Wokwi and drag **Temperature (°C)** above **`27.0 °C`**:
-   - Grafana temperature rises past the orange `T_on` line.
+   - Grafana temperature rises past `T_on`.
    - After HA's `hold_on_s`, Occupancy turns **`occupied`** and the **Pico W green onboard LED turns ON**.
 3. Drag **Temperature (°C)** below **`25.5 °C`**:
    - After `hold_off_s`, Occupancy returns to **`vacant`** and the **Pico W LED turns OFF**.

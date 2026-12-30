@@ -7,7 +7,6 @@ __pycache__/
 eval/runs/
 ha/secrets.yaml
 eval/*.log
-wokwi/.demo_state/
 wokwi/.bridge_state/
 wokwi/build/
 wokwi/secrets.h

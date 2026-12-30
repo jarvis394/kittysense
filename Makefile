@@ -11,7 +11,7 @@ RATE     ?= 10
 MODE     ?= compact
 DURATION ?= 300
 
-.PHONY: help env passwd up up-all down logs ps smoke sim wokwi-build wokwi-bridge wokwi-bridge-down demo demo-down test test-ha-generated test-py test-grafana test-ha e2e
+.PHONY: help env passwd up up-all down logs ps smoke sim wokwi-build wokwi-bridge wokwi-bridge-down test test-ha-generated test-py test-grafana test-ha e2e
 
 help:
 	@echo "make up [PROFILES='ha influx grafana']  start mosquitto (+ optional profiles)"
@@ -21,8 +21,6 @@ help:
 	@echo "make wokwi-build                        build firmware/ (bmp280) .uf2 for Wokwi using Docker"
 	@echo "make wokwi-bridge                       start local-only bridge: Wokwi -> remote/prod MQTT broker"
 	@echo "make wokwi-bridge-down                  stop the local-only Wokwi bridge"
-	@echo "make demo                               start self-contained local Wokwi + HA + InfluxDB + Grafana demo stack"
-	@echo "make demo-down                          stop and remove the local demo stack"
 	@echo "make test                               ha/generate.py --check, pytest simulator/ eval/, grafana unit tests"
 	@echo "make test-ha                            HA package check_config + occupancy run (docker, ~2 min)"
 	@echo "make e2e                                full end-to-end test in throwaway containers (docker, ~7 min)"
@@ -85,7 +83,7 @@ test-ha:
 e2e:
 	stack/scripts/e2e.sh
 
-# self-contained Wokwi + HA + InfluxDB + Grafana presentation demo (see wokwi/README.md)
+# Wokwi Pico W + BMP280 web simulator build & local MQTT bridge (see wokwi/README.md)
 wokwi-build:
 	wokwi/build-firmware.sh
 
@@ -94,9 +92,3 @@ wokwi-bridge:
 
 wokwi-bridge-down:
 	wokwi/bridge.sh down
-
-demo:
-	wokwi/demo.sh up
-
-demo-down:
-	wokwi/demo.sh down
